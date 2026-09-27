@@ -17,16 +17,14 @@ import { URLSearchParams } from 'url';
 import { CookieJar } from 'tough-cookie';
 import { VehicleRegisterOptions } from '../interfaces/common.interfaces';
 import { asyncMap, manageBluelinkyError, Stringifiable, uuidV4 } from '../tools/common.tools';
-import { AuthStrategy, Code } from './authStrategies/authStrategy';
+import { AuthStrategy, Code, Token } from './authStrategies/authStrategy';
 import { EuropeanBrandAuthStrategy } from './authStrategies/european.brandAuth.strategy';
 import { EuropeanLegacyAuthStrategy } from './authStrategies/european.legacyAuth.strategy';
-import { StampMode } from '../constants/stamps';
+import { CCIBundle, EuropeanCCIAuthStrategy } from './authStrategies/european.cci.strategy';
 
 export interface EuropeBlueLinkyConfig extends BlueLinkyConfig {
   language?: EULanguages;
   region: 'EU';
-  stampMode?: StampMode;
-  stampsFile?: string;
 }
 
 interface EuropeanVehicleDescription {
@@ -43,6 +41,8 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
     main: AuthStrategy;
     fallback: AuthStrategy;
   };
+  private cciAuthStrategy: EuropeanCCIAuthStrategy;
+  private cciBundle?: CCIBundle;
   constructor(userConfig: EuropeBlueLinkyConfig) {
     super(userConfig);
     this.userConfig.language = userConfig.language ?? DEFAULT_LANGUAGE;
@@ -59,6 +59,10 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
       main: new EuropeanBrandAuthStrategy(this._environment, this.userConfig.language),
       fallback: new EuropeanLegacyAuthStrategy(this._environment, this.userConfig.language),
     };
+    this.cciAuthStrategy = new EuropeanCCIAuthStrategy(
+      this._environment,
+      this.userConfig.language
+    );
     logger.debug('EU Controller created');
   }
 
@@ -67,8 +71,8 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
   }
 
   public session: Session = {
-    accessToken: undefined,
-    refreshToken: undefined,
+    accessToken: '',
+    refreshToken: '',
     controlToken: undefined,
     deviceId: uuidV4(),
     tokenExpiresAt: 0,
@@ -90,29 +94,39 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
       return 'Token not expired, no need to refresh';
     }
 
-    const formData = new URLSearchParams();
-    formData.append('grant_type', 'refresh_token');
-    formData.append('redirect_uri', 'https://www.getpostman.com/oauth2/callback'); // Oversight from Hyundai developers
-    formData.append('refresh_token', this.session.refreshToken);
+    if (this.cciBundle) {
+      return this.refreshCCIAccessToken(this.cciBundle);
+    }
 
     try {
-      const response = await got(this.environment.endpoints.token, {
-        method: 'POST',
-        headers: {
-          'Authorization': this.environment.basicToken,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Host': this.environment.host,
-          'Connection': 'Keep-Alive',
-          'Accept-Encoding': 'gzip',
-          'User-Agent': 'okhttp/3.10.0',
-        },
+      const uri = this.environment.loginFormHost + this.environment.endpoints.tokenURL;
+
+      const	headers = {
+        'Content-type': 'application/x-www-form-urlencoded',
+        'User-Agent':   'Mozilla/5.0 (Linux; Android 4.1.1; Galaxy Nexus Build/JRO03C) AppleWebKit/535.19 (KHTML, like Gecko) Chrome/18.0.1025.166 Mobile Safari/535.19_CCS_APP_AOS',
+      };
+
+      const formData = new URLSearchParams();
+      formData.append('grant_type', 'refresh_token');
+      formData.append('refresh_token', this.session.refreshToken);
+      formData.append('client_id', this.environment.ccspServiceID);
+      formData.append('client_secret', this.environment.ccspServiceSecret);
+
+      const response = await got.post(uri, {
+        headers: headers,
         body: formData.toString(),
+        followRedirect: true,
         throwHttpErrors: false,
       });
 
       if (response.statusCode !== 200) {
-        logger.debug(`Refresh token failed: ${response.body}`);
-        return `Refresh token failed: ${response.body}`;
+          logger.debug(`Refresh token failed: ${response.body}`);
+          return `Refresh token failed: ${response.body}`;
+      }
+
+      const token = JSON.parse(response.body);
+      if (! token.refresh_token && this.session.refreshToken != '') {
+        token.refresh_token = this.session.refreshToken;
       }
 
       const responseBody = JSON.parse(response.body);
@@ -124,6 +138,36 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
 
     logger.debug('Token refreshed');
     return 'Token refreshed';
+  }
+
+  private async refreshCCIAccessToken(bundle: CCIBundle): Promise<string> {
+    try {
+      this.applyCCIBundle(await this.cciAuthStrategy.refresh(bundle));
+    } catch (err) {
+      logger.debug(
+        `CCI token refresh failed, logging in again: ${(err as Stringifiable).toString()}`
+      );
+      try {
+        this.applyCCIBundle(
+          await this.cciAuthStrategy.login({
+            username: this.userConfig.username ?? '',
+            password: this.userConfig.password ?? '',
+          })
+        );
+      } catch (loginErr) {
+        throw manageBluelinkyError(loginErr, 'EuropeController.refreshAccessToken');
+      }
+    }
+
+    logger.debug('Token refreshed');
+    return 'Token refreshed';
+  }
+
+  private applyCCIBundle(bundle: CCIBundle): void {
+    this.cciBundle = bundle;
+    this.session.accessToken = `Bearer ${bundle.accessToken}`;
+    this.session.refreshToken = bundle.refreshToken;
+    this.session.tokenExpiresAt = bundle.expiresAt;
   }
 
   public async enterPin(): Promise<string> {
@@ -160,93 +204,87 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
       if (!this.userConfig.password || !this.userConfig.username) {
         throw new Error('@EuropeController.login: username and password must be defined.');
       }
-      let authResult: { code: Code; cookies: CookieJar } | null = null;
-      try {
-        logger.debug(
-          `@EuropeController.login: Trying to sign in with ${this.authStrategies.main.name}`
-        );
-        authResult = await this.authStrategies.main.login({
-          password: this.userConfig.password,
-          username: this.userConfig.username,
-        });
-      } catch (e) {
-        logger.error(
-          `@EuropeController.login: sign in with ${
-            this.authStrategies.main.name
-          } failed with error ${(e as Stringifiable).toString()}`
-        );
-        logger.debug(
-          `@EuropeController.login: Trying to sign in with ${this.authStrategies.fallback.name}`
-        );
-        authResult = await this.authStrategies.fallback.login({
-          password: this.userConfig.password,
-          username: this.userConfig.username,
-        });
+      const credentials = {
+        password: this.userConfig.password,
+        username: this.userConfig.username,
+      };
+
+      // A legacy refresh_token obtained before the 2026-08 WAF block still
+      // works as password. Account passwords are limited to 8-20 characters,
+      // so anything longer can only be such a token.
+      let authenticated = false;
+      if (credentials.password.length > 20) {
+        try {
+          logger.debug(
+            `@EuropeController.login: Trying to sign in with ${this.authStrategies.main.name}`
+          );
+          const authResult: { code: Code | Token; cookies: CookieJar } =
+            await this.authStrategies.main.login(credentials);
+          const token = authResult.code as Token;
+          this.cciBundle = undefined;
+          this.session.accessToken = `Bearer ${token.access_token}`;
+          this.session.refreshToken = token.refresh_token;
+          this.session.tokenExpiresAt = Math.floor(Date.now() / 1000 + token.expires_in);
+          authenticated = true;
+        } catch (e) {
+          logger.debug(
+            `@EuropeController.login: sign in with ${
+              this.authStrategies.main.name
+            } failed with error ${(e as Stringifiable).toString()}`
+          );
+        }
       }
+
+      // Otherwise log in with the account password via the OneApp/CCI flow
+      if (!authenticated) {
+        try {
+          logger.debug(
+            `@EuropeController.login: Trying to sign in with ${this.cciAuthStrategy.name}`
+          );
+          this.applyCCIBundle(await this.cciAuthStrategy.login(credentials));
+        } catch (e) {
+          logger.error(
+            `@EuropeController.login: sign in with ${
+              this.cciAuthStrategy.name
+            } failed with error ${(e as Stringifiable).toString()}`
+          );
+
+          throw new Error('@EuropeController.login: Could not manage to get token');
+        }
+      }
+
       logger.debug('@EuropeController.login: Authenticated properly with user and password');
+
       const genRanHex = size =>
         [...Array(size)].map(() => Math.floor(Math.random() * 16).toString(16)).join('');
-      const notificationReponse = await got(
-        `${this.environment.baseUrl}/api/v1/spa/notifications/register`,
-        {
-          method: 'POST',
-          headers: {
-            'ccsp-service-id': this.environment.clientId,
-            'Content-Type': 'application/json;charset=UTF-8',
-            'Host': this.environment.host,
-            'Connection': 'Keep-Alive',
-            'Accept-Encoding': 'gzip',
-            'User-Agent': 'okhttp/3.10.0',
-            'ccsp-application-id': this.environment.appId,
-            'Stamp': await this.environment.stamp(),
-          },
-          body: {
-            pushRegId: genRanHex(64),
-            pushType: 'APNS',
-            uuid: this.session.deviceId,
-          },
-          json: true,
-        }
-      );
+
+      const stamp: string = this.environment.stamp.result as string;
+
+      const data = {
+        'pushRegId': genRanHex(64),
+        'pushType':  this.environment.pushType,
+        'uuid':      crypto.randomUUID(),
+      };
+
+      const headers = {
+        'ccsp-service-id':     this.environment.ccspServiceID,
+        'ccsp-application-id': this.environment.ccspApplicationID,
+        'Content-type':        'application/json;charset=UTF-8',
+        'User-Agent':          'okhttp/3.10.0',
+        'Stamp':               stamp,
+      };
+
+
+      const notificationReponse = await got.post(this.environment.endpoints.deviceIdURL, {
+        headers: headers,
+        body: data,
+        json: true,
+      });
 
       if (notificationReponse) {
         this.session.deviceId = notificationReponse.body.resMsg.deviceId;
       }
       logger.debug('@EuropeController.login: Device registered');
-
-      // Updated token exchange to use new endpoint based on Python fix
-      const tokenUrl = this.environment.brand === 'kia' 
-        ? 'https://idpconnect-eu.kia.com/auth/api/v2/user/oauth2/token'
-        : 'https://idpconnect-eu.hyundai.com/auth/api/v2/user/oauth2/token';
-
-      const tokenFormData = new URLSearchParams();
-      tokenFormData.append('grant_type', 'authorization_code');
-      tokenFormData.append('code', authResult.code);
-      tokenFormData.append('redirect_uri', `${this.environment.baseUrl}/api/v1/user/oauth2/redirect`);
-      tokenFormData.append('client_id', this.environment.clientId);
-      tokenFormData.append('client_secret', 'secret');
-
-      const response = await got(tokenUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'okhttp/3.10.0',
-        },
-        body: tokenFormData.toString(),
-        cookieJar: authResult.cookies,
-        throwHttpErrors: false,
-      });
-
-      if (response.statusCode !== 200) {
-        throw new Error(`@EuropeController.login: Could not manage to get token: ${response.body}`);
-      }
-
-      if (response) {
-        const responseBody = JSON.parse(response.body);
-        this.session.accessToken = `Bearer ${responseBody.access_token}`;
-        this.session.refreshToken = responseBody.refresh_token;
-        this.session.tokenExpiresAt = Math.floor(Date.now() / 1000 + responseBody.expires_in);
-      }
       logger.debug('@EuropeController.login: Session defined properly');
 
       return 'Login success';
@@ -269,7 +307,7 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
         method: 'GET',
         headers: {
           ...this.defaultHeaders,
-          'Stamp': await this.environment.stamp(),
+//        'Stamp': await this.environment.stamp(),
         },
         json: true,
       });
@@ -283,7 +321,7 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
               method: 'GET',
               headers: {
                 ...this.defaultHeaders,
-                'Stamp': await this.environment.stamp(),
+//              'Stamp': await this.environment.stamp(),
               },
               json: true,
             }
@@ -329,7 +367,7 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
       headers: {
         ...this.defaultHeaders,
         'Authorization': this.session.controlToken,
-        'Stamp': await this.environment.stamp(),
+//      'Stamp': await this.environment.stamp(),
       },
       json: true,
     });
@@ -341,7 +379,7 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
       baseUrl: this.environment.baseUrl,
       headers: {
         ...this.defaultHeaders,
-        'Stamp': await this.environment.stamp(),
+//      'Stamp': await this.environment.stamp(),
       },
       json: true,
     });
@@ -352,7 +390,7 @@ export class EuropeanController extends SessionController<EuropeBlueLinkyConfig>
       'Authorization': this.session.accessToken,
       'offset': (new Date().getTimezoneOffset() / 60).toFixed(2),
       'ccsp-device-id': this.session.deviceId,
-      'ccsp-application-id': this.environment.appId,
+      'ccsp-application-id': this.environment.ccspApplicationID,
       'Content-Type': 'application/json',
     };
   }
