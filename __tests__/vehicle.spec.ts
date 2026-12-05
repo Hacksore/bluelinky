@@ -32,7 +32,7 @@ const referenceMap = {
   },
 };
 
-const getVehicle = (region: string) => {
+const getVehicle = (region: string, brand: 'hyundai' | 'kia' = 'hyundai') => {
   const Vehicle = referenceMap[region].vehicle;
   const Controller = referenceMap[region].controller;
 
@@ -41,7 +41,7 @@ const getVehicle = (region: string) => {
     password: 'test',
     region: region,
     autoLogin: true,
-    brand: 'hyundai',
+    brand,
     pin: '1234',
     vin: '4444444444444',
     vehicleId: undefined,
@@ -120,6 +120,7 @@ describe('AmericanVehicle', () => {
   });
 
   it('call status commmand', async () => {
+    gotMock.mockClear();
     gotMock.mockReturnValueOnce({
       body: JSON.stringify({ vehicleStatus: AMERICAN_STATUS_MOCK }),
       statusCode: 200,
@@ -127,6 +128,29 @@ describe('AmericanVehicle', () => {
 
     const response = await vehicle.status({ parsed: true });
     expect(response.engine.range).toEqual(AMERICAN_STATUS_MOCK.dte.value);
+    expect(gotMock.mock.calls[0][0]).toEqual(
+      'https://api.telematics.hyundaiusa.com/ac/v2/rcs/rvs/vehicleStatus'
+    );
+  });
+
+  it('normalizes trailing and leading slashes in _request URL for Kia', async () => {
+    const kiaVehicle = getVehicle('US', 'kia');
+    kiaVehicle.controller.session = {
+      accessToken: 'JEST_TOKEN',
+      refreshToken: 'JEST_TOKEN',
+      tokenExpiresAt: Date.now() / 1000 + 300,
+    };
+
+    gotMock.mockClear();
+    gotMock.mockReturnValueOnce({
+      body: JSON.stringify({ vehicleStatus: AMERICAN_STATUS_MOCK }),
+      statusCode: 200,
+    });
+
+    await kiaVehicle.status({ parsed: true });
+    expect(gotMock.mock.calls[0][0]).toEqual(
+      'https://api.owners.kia.com/apigw/v1/ac/v2/rcs/rvs/vehicleStatus'
+    );
   });
 });
 

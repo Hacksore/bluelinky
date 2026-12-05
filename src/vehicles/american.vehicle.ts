@@ -368,7 +368,9 @@ export default class AmericanVehicle extends Vehicle {
     // if we refreshed token make sure to apply it to the request
     options.headers.access_token = this.controller.session.accessToken;
 
-    const response = await got(`${this.controller.environment.baseUrl}/${service}`, {
+    const baseUrl = this.controller.environment.baseUrl.replace(/\/+$/, '');
+    const path = service.replace(/^\/+/, '');
+    const response = await got(`${baseUrl}/${path}`, {
       throwHttpErrors: false,
       ...options,
     });
